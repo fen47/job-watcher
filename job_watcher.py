@@ -186,11 +186,16 @@ def _himalayas_open_to(j: dict, country: str, utc_offset) -> bool:
 def source_himalayas(cfg: dict) -> list:
     """Himalayas.app remote jobs, filtered to roles open to one country (default Kenya)."""
     scfg = cfg["sources"].get("himalayas", {})
-    country = scfg.get("country", "Kenya")
-    utc_offset = scfg.get("utc_offset", 3)
-    max_pages = int(scfg.get("max_pages", 5))
-    terms = cfg["filters"].get("keywords") or [None]
+    return himalayas_search(
+        country=scfg.get("country", "Kenya"),
+        utc_offset=scfg.get("utc_offset", 3),
+        terms=cfg["filters"].get("keywords") or [None],
+        max_pages=int(scfg.get("max_pages", 5)),
+    )
 
+
+def himalayas_search(country="Kenya", utc_offset=3, terms=(None,), max_pages=5, limit=None) -> list:
+    """Search Himalayas for remote jobs open to `country` (worldwide roles included)."""
     found = {}
     now = time.time()
     for term in terms:
@@ -229,8 +234,10 @@ def source_himalayas(cfg: dict) -> list:
                     tags=(j.get("categories") or []) + [str(j.get("employmentType") or "")],
                     description=strip_html(j.get("description") or j.get("excerpt") or ""),
                 )
+            if limit and len(found) >= limit:
+                break
             time.sleep(1)  # be polite to the free API
-    return list(found.values())
+    return list(found.values())[:limit] if limit else list(found.values())
 
 
 ATOM = "{http://www.w3.org/2005/Atom}"
@@ -344,6 +351,7 @@ class Store:
                 location TEXT, url TEXT, posted TEXT, first_seen TEXT, matched INTEGER
             );
             CREATE TABLE IF NOT EXISTS source_runs (source TEXT PRIMARY KEY, last_run REAL);
+            CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
             """
         )
 
@@ -372,6 +380,13 @@ class Store:
             "SELECT first_seen, title, company, location, url, source FROM jobs "
             "WHERE matched=1 ORDER BY first_seen DESC LIMIT ?", (n,)
         ).fetchall()
+
+    def get(self, k: str, default=None):
+        row = self.db.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+        return row[0] if row else default
+
+    def put(self, k: str, v):
+        self.db.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (k, str(v)))
 
     def commit(self):
         self.db.commit()
@@ -458,6 +473,104 @@ def iter_sources(cfg: dict):
         if feed.get("enabled", True) and feed.get("url"):
             name = "rss:" + (feed.get("name") or urllib.parse.urlparse(feed["url"]).netloc)
             yield name, feed.get("min_interval_minutes", 0), (lambda fd=feed: source_rss(fd))
+
+
+# --------------------------------------------------------------------------- #
+# Telegram commands - text your bot and it replies at its next check
+# --------------------------------------------------------------------------- #
+HELP_TEXT = (
+    "👋 <b>Job Watcher</b>\n\n"
+    "Send me any message and I'll reply with the latest <b>remote jobs open to Kenya</b> "
+    "(worldwide roles included).\n\n"
+    "Examples:\n"
+    "• <code>jobs</code> - latest remote jobs\n"
+    "• <code>data entry</code> - only jobs matching those words\n"
+    "• <code>customer support</code>\n\n"
+    "I check for messages about every 30 minutes, so replies can take a little while."
+)
+WORDS_FOR_LATEST = {"jobs", "job", "latest", "new", "find", "search", "any", "all", "remote", "hi", "hello"}
+
+
+def tg_call(token: str, method: str, params: dict):
+    data = urllib.parse.urlencode(params).encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}", data=data,
+                                 headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+def tg_send(token: str, chat_id, text: str):
+    tg_call(token, "sendMessage", {"chat_id": chat_id, "text": text[:4000], "parse_mode": "HTML",
+                                   "disable_web_page_preview": "true"})
+
+
+def format_job_list(jobs: list, heading: str) -> list:
+    """Return one or more Telegram messages listing the jobs."""
+    msgs, cur = [], heading + "\n"
+    for i, j in enumerate(jobs, 1):
+        item = (f"\n<b>{i}. {html.escape(j.title)}</b>\n"
+                + (f"🏢 {html.escape(j.company)}\n" if j.company else "")
+                + f"📍 {html.escape(j.location)}\n"
+                + (f"🗓 {html.escape(j.posted)}\n" if j.posted else "")
+                + f'🔗 <a href="{html.escape(j.url)}">Apply</a> · Himalayas\n')
+        if len(cur) + len(item) > 3800:
+            msgs.append(cur)
+            cur = ""
+        cur += item
+    msgs.append(cur)
+    return msgs
+
+
+def handle_telegram_messages(cfg: dict, store: Store):
+    tcfg = cfg.get("notifications", {}).get("telegram", {})
+    if not (isinstance(tcfg, dict) and tcfg.get("enabled") and tcfg.get("bot_token")):
+        return
+    token, my_chat = tcfg["bot_token"], str(tcfg.get("chat_id", "")).strip()
+    offset = int(store.get("tg_offset", 0) or 0)
+    try:
+        updates = tg_call(token, "getUpdates", {"offset": offset + 1, "timeout": 0}).get("result", [])
+    except Exception as e:
+        log.warning("Could not read Telegram messages: %s", e)
+        return
+
+    scfg = cfg.get("sources", {}).get("himalayas", {})
+    for upd in updates:
+        store.put("tg_offset", upd["update_id"])
+        store.commit()
+        msg = upd.get("message") or upd.get("edited_message") or {}
+        chat_id = str((msg.get("chat") or {}).get("id", ""))
+        text = (msg.get("text") or "").strip()
+        if not text or chat_id != my_chat:  # only answer you
+            continue
+        log.info("Telegram message received: %r", text)
+        words = text.lstrip("/").strip()
+        low = words.lower()
+        try:
+            if low in ("start", "help", "?"):
+                tg_send(token, chat_id, HELP_TEXT)
+                continue
+            first, _, rest = low.partition(" ")
+            if first in ("find", "search"):
+                low = rest.strip()
+            query = None if (not low or low in WORDS_FOR_LATEST) else low
+            jobs = himalayas_search(
+                country=scfg.get("country", "Kenya"), utc_offset=scfg.get("utc_offset", 3),
+                terms=[query], max_pages=3, limit=10,
+            )
+            if not jobs:
+                tg_send(token, chat_id, f"😕 No remote jobs open to Kenya found for "
+                                        f"<b>{html.escape(query or 'any')}</b> right now. Try other words.")
+                continue
+            what = f"“{html.escape(query)}”" if query else "all kinds"
+            for m in format_job_list(jobs, f"🔎 <b>Latest remote jobs open to Kenya</b> - {what}"):
+                tg_send(token, chat_id, m)
+                time.sleep(0.5)
+        except Exception as e:
+            log.error("Could not answer Telegram message: %s", e)
+            try:
+                tg_send(token, chat_id, "⚠️ Sorry, I couldn't search Himalayas just now. Try again later.")
+            except Exception:
+                pass
 
 
 def check_once(cfg: dict, store: Store) -> list:
@@ -622,6 +735,7 @@ def main(argv=None):
         return
 
     if args.once:
+        handle_telegram_messages(cfg, store)
         check_once(cfg, store)
         return
 
@@ -634,6 +748,7 @@ def main(argv=None):
     log.info("Job Watcher started - checking every %d min. Ctrl+C to stop.", interval)
     try:
         while True:
+            handle_telegram_messages(cfg, store)
             check_once(cfg, store)
             time.sleep(interval * 60)
     except KeyboardInterrupt:
