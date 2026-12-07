@@ -2,7 +2,7 @@ name: Job Watcher
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -31,5 +31,9 @@ jobs:
           git config user.name "job-watcher-bot"
           git config user.email "job-watcher-bot@users.noreply.github.com"
           git add -A
-          git commit -m "Update seen jobs" || echo "Nothing new"
-          git push
+          git commit -m "Update seen jobs" || exit 0
+          for i in 1 2 3; do
+            git pull --rebase -X theirs && git push && exit 0
+            sleep 5
+          done
+          exit 1
