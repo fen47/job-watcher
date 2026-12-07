@@ -1,0 +1,40 @@
+{
+  "check_interval_minutes": 30,
+  "notify_on_first_run": false,
+  "database": "jobs.db",
+
+  "filters": {
+    "keywords": [],
+    "exclude_keywords": [],
+    "exclude_companies": [],
+    "locations": [],
+    "include_unknown_location": true,
+    "search_description": false
+  },
+
+  "sources": {
+    "himalayas": { "enabled": true, "min_interval_minutes": 30, "country": "Kenya", "utc_offset": 3, "max_pages": 5 },
+    "remotive":  { "enabled": false, "min_interval_minutes": 360 },
+    "remoteok":  { "enabled": false, "min_interval_minutes": 60 },
+    "arbeitnow": { "enabled": false, "min_interval_minutes": 60 }
+  },
+
+  "rss_feeds": [],
+
+  "notifications": {
+    "console": true,
+    "email": {
+      "enabled": false,
+      "smtp_host": "smtp.gmail.com",
+      "smtp_port": 587,
+      "username": "you@gmail.com",
+      "password": "your-app-password",
+      "to": ["you@gmail.com"]
+    },
+    "telegram": {
+      "enabled": false,
+      "bot_token": "123456:ABC-your-bot-token",
+      "chat_id": "123456789"
+    }
+  }
+}
