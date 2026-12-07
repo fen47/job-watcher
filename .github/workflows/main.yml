@@ -1,0 +1,35 @@
+name: Job Watcher
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: job-watcher
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the app
+        run: echo "APP=$(dirname "$(find . -name job_watcher.py -not -path './.git/*' | head -n 1)")" >> "$GITHUB_ENV"
+      - name: Send test message
+        if: github.event_name == 'workflow_dispatch'
+        run: cd "$APP" && python3 job_watcher.py --test-notify
+      - name: Check Himalayas for new jobs
+        run: cd "$APP" && python3 job_watcher.py --once
+      - name: Save jobs already seen
+        run: |
+          git config user.name "job-watcher-bot"
+          git config user.email "job-watcher-bot@users.noreply.github.com"
+          git add -A
+          git commit -m "Update seen jobs" || echo "Nothing new"
+          git push
